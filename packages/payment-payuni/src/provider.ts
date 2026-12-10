@@ -17,6 +17,13 @@ import {
   payuniHashInfo,
   verifyPayuniHashInfo,
 } from "./crypto.js";
+import {
+  mapPayuniPaymentType,
+  mapPayuniTradeStatus,
+  type PayuniNotifyInput,
+  type PayuniPaymentNotify,
+  verifyPayuniPaymentNotify,
+} from "./notify.js";
 
 export const PAYUNI_ORIGINS = {
   sandbox: "https://sandbox-api.payuni.com.tw",
@@ -79,12 +86,15 @@ export interface PayuniProvider extends PaymentProvider {
   /** Build the signed UPP form (`/api/upp`). Does not contact PAYUNi. */
   createPayment(input: PayuniCreatePaymentInput): Promise<PayuniCheckoutForm>;
   getPayment(input: GetPaymentRequest): Promise<NormalizedPaymentData>;
+  /** Verify a NotifyURL payment-result POST (HashInfo + AES-GCM). */
+  verifyPaymentNotify(input: PayuniNotifyInput): PayuniPaymentNotify;
 }
 
 /**
  * PAYUNi (統一金流) adapter. Credentials + host live on the instance; `baseUrl`
  * (or the sandbox flag) selects the gateway origin so tests can point it at an
- * MSW mock. Implements the UPP checkout form and trade-query; refund is
+ * MSW mock. Implements the UPP checkout form, trade-query and notify
+ * verification; refund is
  * declared unsupported and rejects with a normalized {@link PaymentError}.
  */
 export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvider {
@@ -269,6 +279,11 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
       }
       return normalizeQueryResult(parsed);
     },
+
+    verifyPaymentNotify(input: PayuniNotifyInput): PayuniPaymentNotify {
+      const { merchantId, hashKey, hashIv } = requireCredentials(config);
+      return verifyPayuniPaymentNotify(input, { merchantId, hashKey, hashIv });
+    },
   };
 }
 
@@ -424,8 +439,8 @@ function tryParseJson(input: string): unknown {
 function normalizeQueryResult(parsed: Record<string, unknown>): NormalizedPaymentData {
   const result = extractFirstResult(parsed);
   return {
-    status: mapTradeStatus(asString(result?.TradeStatus)),
-    method: mapPaymentType(asString(result?.PaymentType)),
+    status: mapPayuniTradeStatus(asString(result?.TradeStatus)),
+    method: mapPayuniPaymentType(asString(result?.PaymentType)),
     amount: asNumber(result?.TradeAmt),
     paidAt: asString(result?.PaymentDay),
     tradeNo: asString(result?.TradeNo),
@@ -458,44 +473,6 @@ function extractFromFlatKeys(parsed: Record<string, unknown>) {
     out[field] = value;
   }
   return out;
-}
-
-function mapTradeStatus(value?: string) {
-  switch (value) {
-    case "1":
-      return "paid";
-    case "2":
-      return "failed";
-    case "3":
-      return "canceled";
-    case "4":
-      return "expired";
-    case "8":
-      return "pending";
-    case "9":
-      return "unpaid";
-    case "0":
-      return "initialized";
-    default:
-      return value ?? "unknown";
-  }
-}
-
-function mapPaymentType(value?: string) {
-  switch (value) {
-    case "1":
-      return "card";
-    case "2":
-      return "atm";
-    case "3":
-      return "cvs";
-    case "9":
-      return "linepay";
-    case "11":
-      return "jkopay";
-    default:
-      return value ?? "unknown";
-  }
 }
 
 function asString(input: unknown): string | undefined {

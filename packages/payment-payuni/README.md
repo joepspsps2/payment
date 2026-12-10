@@ -2,7 +2,7 @@
 
 PAYUNi 統一金流 adapter for [`@paid-tw/payment`](../payment).
 
-Implements **createPayment** (整合式支付頁 UPP form, card only) and **getPayment** (trade query). refund declares `UNSUPPORTED`.
+Implements **createPayment** (整合式支付頁 UPP form, card only), **getPayment** (trade query) and **verifyPaymentNotify** (NotifyURL). refund declares `UNSUPPORTED`.
 
 ```ts
 import { createPayuniProvider } from "@paid-tw/payment-payuni";
@@ -54,3 +54,24 @@ adapter sets are rejected). Seen on the sandbox:
 decrypting, and the decrypted `Status` decides the result. `NOT_FOUND`
 (`QUERY03001`) is reported only when the signed payload says so; a bare,
 unsigned `QUERY03001` rejects with `PROVIDER`, since the order may exist.
+
+## verifyPaymentNotify — NotifyURL
+
+```ts
+// body: the raw form body, URLSearchParams, or a parsed object
+const notify = payuni.verifyPaymentNotify(body);
+if (notify.success) {
+  // decrypted Status is SUCCESS and TradeStatus is 1: notify.merTradeNo / tradeNo / amount
+}
+// answer HTTP 200
+```
+
+`HashInfo` is checked before decrypting; a bad or missing one rejects with
+`AUTH`, a `MerID` that does not match the provider's rejects with
+`VALIDATION`. `verifyPayuniPaymentNotify(body, { hashKey, hashIv, merchantId })`
+does the same without a provider.
+
+Seen on the sandbox: the notify arrives about 1.5 s after the buyer returns,
+declined cards are notified too, and a notify answered with a non-200 status
+was not re-sent within the next 18 minutes. Do not rely on retries; query the
+order with `getPayment` when a notify is missing.

@@ -58,3 +58,40 @@ export const QUERY_QS_JSON_RESULT = [
     ]),
   )}`,
 ].join("&");
+
+/**
+ * NotifyURL payloads (decrypted query string) for a UPP card payment. Field
+ * names follow the UPP notify section of the PAYUNi docs and the card fields of
+ * the `trade/query` fixtures above; values are placeholders. No live notify
+ * body has been recorded yet — replace these with a recording when one is.
+ */
+export const NOTIFY_CARD_PAID = [
+  "Status=SUCCESS",
+  "MerID=TESTMER01",
+  "MerTradeNo=ORDER-123",
+  "TradeNo=UNI20260630000001",
+  "TradeAmt=100",
+  "TradeStatus=1",
+  "PaymentType=1",
+  "Card6No=400022",
+  "Card4No=1234",
+  "AuthCode=123456",
+  "AuthDay=20260630",
+  "AuthTime=120000",
+].join("&");
+
+/**
+ * A declined test card. On the sandbox the declined trade queries as
+ * TradeStatus 3 and a notify is still sent; the decrypted Status of that notify
+ * was not captured, so the adapter does not rely on it (`success` also needs
+ * TradeStatus 1).
+ */
+export const NOTIFY_CARD_FAILED = [
+  "Status=SUCCESS",
+  "MerID=TESTMER01",
+  "MerTradeNo=ORDER-124",
+  "TradeNo=UNI20260630000004",
+  "TradeAmt=120",
+  "TradeStatus=3",
+  "PaymentType=1",
+].join("&");
