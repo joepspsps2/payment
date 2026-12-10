@@ -8,6 +8,7 @@ import {
   type NormalizedPaymentData,
   type PaymentProvider,
   type ProviderRuntimeConfig,
+  type RefundPaymentRequest,
 } from "@paid-tw/payment";
 import {
   buildQuery,
@@ -39,7 +40,18 @@ export const PAYUNI_TRADE_LIMIT = { min: 60, max: 600 } as const;
 const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
   "CREATE_PAYMENT",
   "GET_PAYMENT",
+  "REFUND_PAYMENT",
 ]);
+
+/** API paths for the credit-card trade actions. */
+export const PAYUNI_PATHS = {
+  upp: "/api/upp",
+  query: "/api/trade/query",
+  /** 交易請退款 (Version 1.0): CloseType=2 refunds a captured trade. */
+  close: "/api/trade/close",
+  /** 交易取消授權 (Version 1.0): voids a trade that is not captured yet. */
+  cancel: "/api/trade/cancel",
+} as const;
 
 /**
  * PAYUNi's UPP checkout is a **browser form post**: auto-submit `action` +
@@ -81,11 +93,36 @@ export interface PayuniUppFields {
 
 export type PayuniCreatePaymentInput = CreatePaymentRequest & PayuniUppFields;
 
+/**
+ * `trade/close` is keyed by PAYUNi's `TradeNo` (UNi 序號) and needs the
+ * amount; `orderId` is kept for the shared contract but not sent.
+ */
+export type PayuniRefundInput = RefundPaymentRequest & { tradeNo: string; amount: number };
+
+export interface PayuniCancelAuthorizationInput {
+  /** PAYUNi TradeNo (UNi 序號). */
+  tradeNo: string;
+}
+
+/** Result of a verified, successful trade action. */
+export interface PayuniTradeActionResult {
+  tradeNo: string;
+  /** Decrypted Status — always `SUCCESS` here (anything else rejects). */
+  status: string;
+  message: string;
+  /** Decrypted payload. */
+  raw: Record<string, unknown>;
+}
+
 /** PAYUNi narrows the shared contract to its concrete shapes (still assignable). */
 export interface PayuniProvider extends PaymentProvider {
   /** Build the signed UPP form (`/api/upp`). Does not contact PAYUNi. */
   createPayment(input: PayuniCreatePaymentInput): Promise<PayuniCheckoutForm>;
   getPayment(input: GetPaymentRequest): Promise<NormalizedPaymentData>;
+  /** `trade/close` CloseType=2 (退款) on a captured card trade. */
+  refundPayment(input: PayuniRefundInput): Promise<PayuniTradeActionResult>;
+  /** `trade/cancel` (取消授權) on a card trade that is not captured yet. */
+  cancelAuthorization(input: PayuniCancelAuthorizationInput): Promise<PayuniTradeActionResult>;
   /** Verify a NotifyURL payment-result POST (HashInfo + AES-GCM). */
   verifyPaymentNotify(input: PayuniNotifyInput): PayuniPaymentNotify;
 }
@@ -93,9 +130,8 @@ export interface PayuniProvider extends PaymentProvider {
 /**
  * PAYUNi (統一金流) adapter. Credentials + host live on the instance; `baseUrl`
  * (or the sandbox flag) selects the gateway origin so tests can point it at an
- * MSW mock. Implements the UPP checkout form, trade-query and notify
- * verification; refund is
- * declared unsupported and rejects with a normalized {@link PaymentError}.
+ * MSW mock. Implements the UPP checkout form, trade-query, notify
+ * verification, refund (`trade/close`) and cancel-authorization (`trade/cancel`).
  */
 export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvider {
   const origin = (
@@ -161,15 +197,29 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
 
       return {
         mode: "redirect",
-        action: `${origin}/api/upp`,
+        action: `${origin}${PAYUNI_PATHS.upp}`,
         method: "POST",
         params: payuniEnvelope(merchantId, PAYUNI_UPP_VERSION, fields, hashKey, hashIv),
       };
     },
 
-    async refundPayment() {
+    async refundPayment(input: PayuniRefundInput): Promise<PayuniTradeActionResult> {
       assertSupports("payuni", CAPABILITIES, "REFUND_PAYMENT");
-      throw new PaymentError("UNSUPPORTED", "PAYUNi refundPayment 尚未實作", "payuni");
+      const tradeNo = requireTradeNo(input.tradeNo, "退款");
+      if (!Number.isInteger(input.amount) || input.amount <= 0) {
+        throw new PaymentError("VALIDATION", "PAYUNi 退款需要金額 amount（正整數，TWD）", "payuni");
+      }
+      return tradeAction(PAYUNI_PATHS.close, "trade/close", tradeNo, {
+        CloseType: 2,
+        TradeAmt: input.amount,
+      });
+    },
+
+    async cancelAuthorization(
+      input: PayuniCancelAuthorizationInput,
+    ): Promise<PayuniTradeActionResult> {
+      const tradeNo = requireTradeNo(input.tradeNo, "取消授權");
+      return tradeAction(PAYUNI_PATHS.cancel, "trade/cancel", tradeNo, {});
     },
 
     async getPayment(input: GetPaymentRequest): Promise<NormalizedPaymentData> {
@@ -193,7 +243,7 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
 
       let response: Response;
       try {
-        response = await fetch(`${origin}/api/trade/query`, {
+        response = await fetch(`${origin}${PAYUNI_PATHS.query}`, {
           method: "POST",
           headers: {
             "Content-Type": "application/x-www-form-urlencoded",
@@ -285,6 +335,126 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
       return verifyPayuniPaymentNotify(input, { merchantId, hashKey, hashIv });
     },
   };
+
+  /**
+   * POST a Version 1.0 trade action and accept only a verified payload whose
+   * decrypted Status is SUCCESS. Once the request may have reached PAYUNi, a
+   * reply that cannot be verified rejects with `UNKNOWN` — query the trade
+   * before retrying.
+   */
+  async function tradeAction(
+    path: string,
+    label: string,
+    tradeNo: string,
+    extra: Record<string, string | number>,
+  ): Promise<PayuniTradeActionResult> {
+    const { merchantId, hashKey, hashIv } = requireCredentials(config);
+    const envelope = payuniEnvelope(
+      merchantId,
+      "1.0",
+      { MerID: merchantId, TradeNo: tradeNo, Timestamp: epochSeconds(), ...extra },
+      hashKey,
+      hashIv,
+    );
+
+    let response: Response;
+    try {
+      response = await fetch(`${origin}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "User-Agent": "payuni",
+        },
+        body: new URLSearchParams(envelope),
+      });
+    } catch (err) {
+      throw new PaymentError("NETWORK", `PAYUNi ${label} 連線失敗`, "payuni", { cause: err });
+    }
+    if (!response.ok) {
+      throw new PaymentError(
+        "PROVIDER",
+        `PAYUNi ${label} failed: ${response.status} ${response.statusText}`,
+        "payuni",
+        { rawCode: String(response.status) },
+      );
+    }
+
+    const text = await response.text();
+    if (process.env.PAID_DEBUG === "1") {
+      console.error(`[payuni] ${label} response:`, text);
+    }
+    let result: PayuniQueryResponse;
+    try {
+      result = JSON.parse(text) as PayuniQueryResponse;
+    } catch {
+      throw new PaymentError("UNKNOWN", `PAYUNi ${label} 回應不是 JSON，無法確認結果`, "payuni", {
+        raw: text,
+      });
+    }
+
+    if (!result.EncryptInfo) {
+      if (result.Status && result.Status !== "SUCCESS") {
+        throw new PaymentError(
+          "PROVIDER",
+          `PAYUNi ${label} 失敗 ${result.Status}: ${result.Message ?? ""}（未加密回應）`,
+          "payuni",
+          { rawCode: result.Status, rawMessage: result.Message, raw: result },
+        );
+      }
+      throw new PaymentError(
+        "UNKNOWN",
+        `PAYUNi ${label} 回應沒有可驗證的加密內容，無法確認結果`,
+        "payuni",
+        { rawCode: result.Status, raw: result },
+      );
+    }
+    if (!verifyPayuniHashInfo(result.EncryptInfo, result.HashInfo, hashKey, hashIv)) {
+      throw new PaymentError(
+        "UNKNOWN",
+        `PAYUNi ${label} 回應 HashInfo 驗證失敗，無法確認結果`,
+        "payuni",
+        {
+          rawCode: result.Status,
+          raw: result,
+        },
+      );
+    }
+    let decrypted: Record<string, unknown>;
+    try {
+      decrypted = parseDecryptedPayload(payuniDecrypt(result.EncryptInfo, hashKey, hashIv));
+    } catch (err) {
+      throw new PaymentError("UNKNOWN", `PAYUNi ${label} 回應解密失敗，無法確認結果`, "payuni", {
+        raw: result,
+        cause: err,
+      });
+    }
+
+    const status = asString(decrypted.Status);
+    const message = asString(decrypted.Message) ?? "";
+    if (status === "SUCCESS") {
+      return { tradeNo, status, message, raw: decrypted };
+    }
+    if (!status) {
+      throw new PaymentError(
+        "UNKNOWN",
+        `PAYUNi ${label} 回應的加密內容沒有 Status，無法確認結果`,
+        "payuni",
+        { rawCode: result.Status, raw: decrypted },
+      );
+    }
+    throw new PaymentError("PROVIDER", `PAYUNi ${label} 失敗 ${status}: ${message}`, "payuni", {
+      rawCode: status,
+      rawMessage: message,
+      raw: decrypted,
+    });
+  }
+}
+
+function requireTradeNo(tradeNo: string | undefined, label: string): string {
+  if (!tradeNo) {
+    throw new PaymentError("VALIDATION", `PAYUNi ${label}需要 tradeNo（UNi 序號）`, "payuni");
+  }
+  return tradeNo;
 }
 
 function requireCredentials(config: ProviderRuntimeConfig) {

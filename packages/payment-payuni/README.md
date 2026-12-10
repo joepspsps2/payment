@@ -2,7 +2,7 @@
 
 PAYUNi 統一金流 adapter for [`@paid-tw/payment`](../payment).
 
-Implements **createPayment** (整合式支付頁 UPP form, card only), **getPayment** (trade query) and **verifyPaymentNotify** (NotifyURL). refund declares `UNSUPPORTED`.
+Implements **createPayment** (整合式支付頁 UPP form, card only), **getPayment** (trade query), **verifyPaymentNotify** (NotifyURL), **refundPayment** (`trade/close` CloseType=2) and **cancelAuthorization** (`trade/cancel`).
 
 ```ts
 import { createPayuniProvider } from "@paid-tw/payment-payuni";
@@ -75,3 +75,39 @@ Seen on the sandbox: the notify arrives about 1.5 s after the buyer returns,
 declined cards are notified too, and a notify answered with a non-200 status
 was not re-sent within the next 18 minutes. Do not rely on retries; query the
 order with `getPayment` when a notify is missing.
+
+## refundPayment / cancelAuthorization — card trades
+
+Both are keyed by PAYUNi's `TradeNo` (UNi 序號) and accept only a verified
+reply whose decrypted `Status` is `SUCCESS`.
+
+```ts
+// captured (CloseStatus 2): 退款
+await payuni.refundPayment({ orderId: "ORDER-123", tradeNo, amount: 100 });
+// not captured yet (CloseStatus 9, or 3 after a cancelled capture): 取消授權
+await payuni.cancelAuthorization({ tradeNo });
+```
+
+Which one applies depends on the trade's capture state, which `getPayment`
+returns in `raw`:
+
+```ts
+const trade = await payuni.getPayment({ tradeNo });
+const { CloseStatus, RefundStatus, RemainAmt } = trade.raw as Record<string, string>;
+// CloseStatus "2" captured → refundPayment
+// CloseStatus "9" not captured, "3" capture cancelled → cancelAuthorization
+// CloseStatus "1" capture requested, "7" processing → wait, try again later
+// RefundStatus "1" / "2" / "8" with RemainAmt "0" → already refunded, do not send again
+```
+
+Errors: a decrypted error `Status` rejects with `PROVIDER` (`rawCode` kept).
+`UNKNOWN` means the request may have reached PAYUNi but the reply could not be
+verified (unsigned, bad `HashInfo`, not decryptable, no `Status`, not JSON) —
+like `NETWORK`, query the trade before sending again.
+
+The status codes above follow the PAYUNi docs. Seen on the sandbox: card
+payments are captured at once (`CloseStatus=2`), and a `trade/close`
+CloseType=2 request with these fields on such a trade was accepted (處理成功); a query right after
+showed `RefundStatus=2`, `RefundAmt` = the amount and `RemainAmt=0`.
+`cancelAuthorization` was not exercised there, since sandbox trades are already
+captured.

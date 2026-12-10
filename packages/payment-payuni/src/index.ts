@@ -2,13 +2,17 @@
 export {
   createPayuniProvider,
   PAYUNI_ORIGINS,
+  PAYUNI_PATHS,
   PAYUNI_TRADE_LIMIT,
   PAYUNI_UPP_VERSION,
 } from "./provider.js";
 export type {
+  PayuniCancelAuthorizationInput,
   PayuniCheckoutForm,
   PayuniCreatePaymentInput,
   PayuniProvider,
+  PayuniRefundInput,
+  PayuniTradeActionResult,
   PayuniUppFields,
 } from "./provider.js";
 export {
